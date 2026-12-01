@@ -304,15 +304,32 @@ impl Reader {
         let worker = thread::Builder::new()
             .name("imu-reader".into())
             .spawn(move || {
-                let mut d = match open(&c) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tracing::warn!(model=%c.model,error=%e,"IMU initialization failed");
-                        shared.store(Arc::new(Status {
-                            error: Some(format!("{}: {e}", c.model)),
-                            ..Status::default()
-                        }));
+                let mut retry_delay = Duration::from_millis(250);
+                let mut init_error = None;
+                let mut d = loop {
+                    if quit.load(Ordering::Acquire) {
                         return;
+                    }
+                    match open(&c) {
+                        Ok(driver) => {
+                            if init_error.is_some() {
+                                tracing::info!(model=%c.model, "IMU initialization recovered");
+                            }
+                            break driver;
+                        }
+                        Err(error) => {
+                            let message = format!("{}: {error}", c.model);
+                            if init_error.as_ref() != Some(&message) {
+                                tracing::warn!(model=%c.model, %error, "IMU initialization failed; retrying");
+                                shared.store(Arc::new(Status {
+                                    error: Some(message.clone()),
+                                    ..Status::default()
+                                }));
+                                init_error = Some(message);
+                            }
+                            thread::park_timeout(retry_delay);
+                            retry_delay = (retry_delay * 2).min(Duration::from_secs(2));
+                        }
                     }
                 };
                 let mut p = Processor::new(c, cal);
