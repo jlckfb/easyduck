@@ -8,11 +8,20 @@ import subprocess
 import threading
 import time
 
+if __package__:
+    from .media_devices import usb_media
+    from .usb_speaker import usb_speaker_volume
+else:
+    from media_devices import usb_media
+    from usb_speaker import usb_speaker_volume
+
 PCM = ('-t', 'raw', '-f', 'S16_LE', '-r', '16000', '-c', '1',
        '--period-time=20000', '--buffer-time=80000')
 PACKET = 1920  # 60 ms, signed 16-bit little-endian mono.
-CAPTURE = 'plughw:CARD=rockchiprk809co,DEV=0'
+CODEC_CARD = 'rockchiprk809co'
+CAPTURE = f'plughw:CARD={CODEC_CARD},DEV=0'
 MIC_BOOST = 'MIC Boost Gain'
+USB_MIC_VOLUME = 'Mic Capture Volume'
 SPEAKER_VOLUME = 'DAC Playback Volume'
 SPEAKER_DEFAULT = 252
 SPEAKER_STEP = 5
@@ -38,6 +47,8 @@ class Intercom:
         self.next_login = 0
         self.process = None
         self.mode = None
+        self.usb_audio = None
+        self.mic_gain = mic_boost
         self.mixer_values = {}
         self.received = bytearray()
         self.stop = threading.Event()
@@ -50,20 +61,54 @@ class Intercom:
                 if self.token and time.monotonic() >= self.expires:
                     self._reset()
 
-    def _mixer(self, action, name, *values):
+    def _amixer(self, card, *args):
         return subprocess.check_output(
-            ('amixer', '-c', 'rockchiprk809co', action, f'name={name}', *values),
+            ('amixer', '-c', str(card), *args),
             stderr=subprocess.DEVNULL, timeout=1, text=True,
+            env={**os.environ, 'LC_ALL': 'C'},
         )
+
+    def _mixer(self, action, name, *values, card=CODEC_CARD):
+        return self._amixer(card, action, f'name={name}', *values)
 
     def _set_mixer(self, name, value):
         current = self._mixer('cget', name).rsplit(': values=', 1)[-1].split()[0]
         self.mixer_values[name] = current
         self._mixer('cset', name, value)
 
+    def _set_mic_gain(self, gain):
+        if self.usb_audio is None:
+            self._mixer('cset', MIC_BOOST, f'{gain},{gain}')
+        else:
+            initial = int(self.mixer_values[USB_MIC_VOLUME])
+            # Four levels up to the module's existing capture gain.
+            raw = (initial * (gain + 1) + 2) // 4
+            self._mixer('cset', USB_MIC_VOLUME, str(raw), card=self.usb_audio.card)
+        self.mic_gain = gain
+
+    def _configure_mic(self, gain):
+        if self.usb_audio is None:
+            self._set_mixer('Capture MIC Path', 'Main Mic')
+            self._set_mixer(MIC_BOOST, f'{gain},{gain}')
+            self.mic_gain = gain
+            return
+        result = self._mixer('cget', USB_MIC_VOLUME, card=self.usb_audio.card)
+        self.mixer_values[USB_MIC_VOLUME] = result.rsplit(': values=', 1)[1].split()[0]
+        self._set_mic_gain(gain)
+
+    def _check_usb_audio(self):
+        if self.usb_audio is not None and not self.usb_audio.audio_present():
+            self._stop_process()
+            self.mixer_values.clear()
+            self.usb_audio = None
+            self._configure_mic(self.mic_gain)
+
     def speaker_volume(self, percent=None):
         with self.speaker_lock:
             try:
+                media, _ = usb_media()
+                if media is not None:
+                    return usb_speaker_volume(media.card, percent)
                 if percent is not None:
                     raw = (0 if percent == 0 else
                            SPEAKER_DEFAULT + round(20 * math.log10(percent / 100) / DAC_DB_PER_STEP))
@@ -104,11 +149,14 @@ class Intercom:
     def _reset(self):
         self.token = None
         self._stop_process()
-        for name, value in reversed(tuple(self.mixer_values.items())):
-            try:
-                self._mixer('cset', name, value)
-            except (OSError, subprocess.SubprocessError):
-                print(f'Intercom could not restore {name}', flush=True)
+        if self.usb_audio is None or self.usb_audio.audio_present():
+            card = self.usb_audio.card if self.usb_audio is not None else CODEC_CARD
+            for name, value in reversed(tuple(self.mixer_values.items())):
+                try:
+                    self._mixer('cset', name, value, card=card)
+                except (OSError, subprocess.SubprocessError):
+                    print(f'Intercom could not restore {name}', flush=True)
+        self.usb_audio = None
         self.mixer_values.clear()
 
     def shutdown(self):
@@ -132,9 +180,9 @@ class Intercom:
                 raise IntercomError(409, 'intercom_busy')
             self._reset()
             try:
-                self._set_mixer('Capture MIC Path', 'Main Mic')
-                self._set_mixer(MIC_BOOST, f'{gain},{gain}')
-            except (OSError, subprocess.SubprocessError, IndexError):
+                self.usb_audio, _ = usb_media()
+                self._configure_mic(gain)
+            except (OSError, subprocess.SubprocessError, IndexError, ValueError):
                 self._reset()
                 raise IntercomError(503, 'intercom_audio_failed')
             self.token = secrets.token_hex(24)
@@ -150,16 +198,19 @@ class Intercom:
                 raise IntercomError(401, 'intercom_closed')
             # Keep the original mixer value saved by open() for session cleanup.
             try:
-                self._mixer('cset', MIC_BOOST, f'{gain},{gain}')
-            except (OSError, subprocess.SubprocessError) as error:
+                self._check_usb_audio()
+                self._set_mic_gain(gain)
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
                 raise IntercomError(503, 'intercom_audio_failed') from error
 
     def _switch(self, mode):
+        self._check_usb_audio()
         if self.mode == mode and self.process.poll() is None:
             return
         self._stop_process(drain=mode == 'listen')
         if mode == 'listen':
-            args = ('arecord', '-q', '-D', CAPTURE, *PCM)
+            capture = self.usb_audio.pcm if self.usb_audio is not None else CAPTURE
+            args = ('arecord', '-q', '-D', capture, *PCM)
             self.process = subprocess.Popen(
                 args, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
         else:
@@ -205,7 +256,7 @@ class Intercom:
                     if select.select([], [fd], [], 0.12)[1]:
                         os.write(fd, data)
                 return b''
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError, IndexError, ValueError):
                 self._reset()
                 raise IntercomError(503, 'intercom_audio_failed')
 

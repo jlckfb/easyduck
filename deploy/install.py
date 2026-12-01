@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 
@@ -54,7 +56,7 @@ def mapping(profile, binaries):
 
     for name in ('network_routes.py', 'navigation-client.js', 'local_auth.py'):
         result.append((ROOT / 'deploy' / name, Path('opt/robot/deploy') / name))
-    for name in ('server.py', 'usb_camera.py', 'intercom.py', 'intercom_stream.py',
+    for name in ('server.py', 'usb_camera.py', 'media_devices.py', 'usb_speaker.py', 'intercom.py', 'intercom_stream.py',
                  'android_intercom.py', 'requirements-intercom.txt'):
         result.append((ROOT / 'web' / name, Path('opt/robot/xgoduck-web') / name))
     for name in ('first_setup.py', 'connections.py', 'navigation.py'):
@@ -76,6 +78,8 @@ def mapping(profile, binaries):
     tree(ROOT / 'deploy/alsa', 'var/lib/alsa')
     if profile == 'board':
         result.append((ROOT / 'deploy/easyduck-speaker.conf', Path('etc/alsa/conf.d/99-easyduck-speaker.conf')))
+        result.append((ROOT / 'deploy/70-easyduck-speaker.rules', Path('etc/udev/rules.d/70-easyduck-speaker.rules')))
+        result.append((ROOT / 'deploy/speaker_route.py', Path('opt/robot/deploy/speaker_route.py')))
     result.append((ROOT / 'LICENSE', Path('opt/robot/licenses/LICENSE')))
     result.append((ROOT / 'NOTICE', Path('opt/robot/licenses/NOTICE')))
     result.append((ROOT / 'THIRD_PARTY_NOTICES.md', Path('opt/robot/licenses/THIRD_PARTY_NOTICES.md')))
@@ -157,6 +161,10 @@ def apply(target, profile, binaries, replace_config=False, allow_live=False):
             finally:
                 if temporary.is_symlink():
                     temporary.unlink()
+        if target == Path('/') and profile == 'board':
+            subprocess.run(('udevadm', 'control', '--reload-rules'), check=True, timeout=5)
+            subprocess.run((sys.executable, '-B', '/opt/robot/deploy/speaker_route.py'),
+                           check=True, timeout=5)
     except Exception as error:
         raise RuntimeError('Installation incomplete; rollback manifest: ' + str(backup / 'manifest.json')) from error
     return backup
