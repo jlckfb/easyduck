@@ -81,7 +81,9 @@ async function sendCommand(priority=false){
   const request=new AbortController();
   commandRequest=request;commandPending=false;
   previous?.abort();
-  try{await postCommand({twist:[...motion],head:[+$('head0').value,-deadzone(sticks.right.y),-deadzone(sticks.right.x),+$('head3').value],mouth:callLevel*30,vocal:callHeld?callLevel:0},request);}
+  // The gateway squares vocal. Give the sound an audible start while the mouth ramps.
+  const vocal=callHeld?Math.sqrt(callStartVolume+(1-callStartVolume)*callLevel):0;
+  try{await postCommand({twist:[...motion],head:[+$('head0').value,-deadzone(sticks.right.y),-deadzone(sticks.right.x),+$('head3').value],mouth:callLevel*30,vocal},request);}
   catch(e){if(commandRequest===request&&e.name!=='AbortError')showError(e);}
   finally{
     if(commandRequest===request){
@@ -115,22 +117,27 @@ function joystick(id,side){
 }
 joystick('joy-left','left');joystick('joy-right','right');
 function zero(){cancelCall();keys.clear();resetSticks.forEach(reset=>reset());updateMotion();sendCommand(true);}
+const callStartVolume=.8;
 let callPointer=null,callHeld=false,callLevel=0,callTick=performance.now();
 function renderCall(){
  $('call').setAttribute('aria-pressed',String(callHeld));
  $('call').style.setProperty('--call-level',`${Math.round(callLevel*100)}%`);
  $('call-level').textContent=callLevel>0?`${callHeld?t('鸣叫'):t('回落中')} ${Math.round(callLevel*100)}%`:t('按得越久，叫声越响');
 }
+function startCall(){
+ callHeld=true;callTick=performance.now();
+ renderCall();sendCommand(true);
+}
 function releaseCall(){
  const id=callPointer;callPointer=null;callHeld=false;callLevel=0;
  if(id!==null&&$('call').hasPointerCapture(id))$('call').releasePointerCapture(id);
- renderCall();sendCommand();
+ renderCall();sendCommand(true);
 }
 function cancelCall(){callHeld=false;callLevel=0;const id=callPointer;callPointer=null;
  if(id!==null&&$('call').hasPointerCapture(id))$('call').releasePointerCapture(id);renderCall();}
-$('call').onpointerdown=e=>{if(!webAllowed||callPointer!==null||e.button!==0)return;e.preventDefault();callPointer=e.pointerId;callHeld=true;callTick=performance.now();$('call').setPointerCapture(e.pointerId);renderCall();sendCommand();};
+$('call').onpointerdown=e=>{if(!webAllowed||callPointer!==null||e.button!==0)return;e.preventDefault();callPointer=e.pointerId;$('call').setPointerCapture(e.pointerId);startCall();};
 $('call').onpointerup=$('call').onpointercancel=$('call').onlostpointercapture=e=>{if(e.pointerId===callPointer)releaseCall();};
-$('call').onkeydown=e=>{if((e.key==='Enter'||e.key===' ')&&webAllowed&&!e.repeat){e.preventDefault();callHeld=true;callTick=performance.now();renderCall();}};
+$('call').onkeydown=e=>{if((e.key==='Enter'||e.key===' ')&&webAllowed&&!e.repeat){e.preventDefault();startCall();}};
 $('call').onkeyup=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();releaseCall();}};
 $('call').onblur=()=>{if(callHeld)releaseCall();};
 setInterval(()=>{const now=performance.now(),dt=Math.min((now-callTick)/1000,.1);callTick=now;
